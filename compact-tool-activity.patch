@@ -1,0 +1,1017 @@
+diff --git a/assets/settings/default.json b/assets/settings/default.json
+index e639389..71472c0 100644
+--- a/assets/settings/default.json
++++ b/assets/settings/default.json
+@@ -1396,6 +1396,11 @@
+     //
+     // Default: true
+     "expand_terminal_card": true,
++    // Whether to collapse consecutive tool calls and thinking blocks in the agent panel
++    // into a single summary row. Tool calls that wait for user input are always shown.
++    //
++    // Default: false
++    "collapse_tool_activity": false,
+     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
+     // The command is sent to the shell as if typed, so it is interpreted by your
+     // configured shell (including on Windows and remote/WSL projects).
+diff --git a/crates/agent/src/tool_permissions.rs b/crates/agent/src/tool_permissions.rs
+index c28f51e..1ab95e0 100644
+--- a/crates/agent/src/tool_permissions.rs
++++ b/crates/agent/src/tool_permissions.rs
+@@ -620,6 +620,7 @@ mod tests {
+             enable_feedback: false,
+             expand_edit_card: true,
+             expand_terminal_card: true,
++            collapse_tool_activity: false,
+             terminal_init_command: None,
+             cancel_generation_on_terminal_stop: true,
+             use_modifier_to_send: true,
+diff --git a/crates/agent_settings/src/agent_settings.rs b/crates/agent_settings/src/agent_settings.rs
+index 48325b1..a515d3d 100644
+--- a/crates/agent_settings/src/agent_settings.rs
++++ b/crates/agent_settings/src/agent_settings.rs
+@@ -241,6 +241,7 @@ pub struct AgentSettings {
+     pub enable_feedback: bool,
+     pub expand_edit_card: bool,
+     pub expand_terminal_card: bool,
++    pub collapse_tool_activity: bool,
+     pub terminal_init_command: Option<String>,
+     pub thinking_display: ThinkingBlockDisplay,
+     pub cancel_generation_on_terminal_stop: bool,
+@@ -829,6 +830,7 @@ impl Settings for AgentSettings {
+             enable_feedback: agent.enable_feedback.unwrap(),
+             expand_edit_card: agent.expand_edit_card.unwrap(),
+             expand_terminal_card: agent.expand_terminal_card.unwrap(),
++            collapse_tool_activity: agent.collapse_tool_activity.unwrap(),
+             terminal_init_command: agent
+                 .terminal_init_command
+                 .filter(|command| !command.trim().is_empty()),
+diff --git a/crates/agent_ui/src/agent_panel.rs b/crates/agent_ui/src/agent_panel.rs
+index 6f1bdca..5c5b5be 100644
+--- a/crates/agent_ui/src/agent_panel.rs
++++ b/crates/agent_ui/src/agent_panel.rs
+@@ -53,7 +53,7 @@ use crate::{
+     AgentDiffPane, ConversationView, CopyThreadToClipboard, Follow, LoadThreadFromClipboard,
+     NewTerminalThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff, RenameSelectedThread,
+     ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
+-    ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
++    ShowThreadMetadata, ToggleCollapseToolActivity, ToggleNewThreadMenu, ToggleOptionsMenu,
+     conversation_view::{
+         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
+     },
+@@ -561,6 +561,20 @@ pub fn init(cx: &mut App) {
+                         AgentDiffPane::deploy_in_workspace(thread, workspace, window, cx);
+                     }
+                 })
++                .register_action(|workspace, _: &ToggleCollapseToolActivity, _window, cx| {
++                    let collapse_tool_activity =
++                        !AgentSettings::get_global(cx).collapse_tool_activity;
++                    update_settings_file(
++                        workspace.app_state().fs.clone(),
++                        cx,
++                        move |settings, _| {
++                            settings
++                                .agent
++                                .get_or_insert_default()
++                                .collapse_tool_activity = Some(collapse_tool_activity);
++                        },
++                    );
++                })
+                 .register_action(|workspace, _: &ToggleOptionsMenu, window, cx| {
+                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                         workspace.focus_panel::<AgentPanel>(window, cx);
+@@ -5814,6 +5828,19 @@ impl AgentPanel {
+                                     });
+                                 }
+ 
++                                menu = menu.toggleable_entry(
++                                    "Collapse Tool Activity",
++                                    AgentSettings::get_global(cx).collapse_tool_activity,
++                                    IconPosition::Start,
++                                    Some(ToggleCollapseToolActivity.boxed_clone()),
++                                    |window, cx| {
++                                        window.dispatch_action(
++                                            ToggleCollapseToolActivity.boxed_clone(),
++                                            cx,
++                                        );
++                                    },
++                                );
++
+                                 menu = menu.separator();
+                             }
+                         }
+diff --git a/crates/agent_ui/src/agent_ui.rs b/crates/agent_ui/src/agent_ui.rs
+index 07de28f..9975116 100644
+--- a/crates/agent_ui/src/agent_ui.rs
++++ b/crates/agent_ui/src/agent_ui.rs
+@@ -365,6 +365,8 @@ actions!(
+         OpenPermissionDropdown,
+         /// Toggles thinking mode for models that support extended thinking.
+         ToggleThinkingMode,
++        /// Toggles collapsing consecutive tool calls and thinking blocks into one summary row.
++        ToggleCollapseToolActivity,
+         /// Cycles through available thinking effort levels for the current model.
+         CycleThinkingEffort,
+         /// Toggles the thinking effort selector menu open or closed.
+@@ -1197,6 +1199,7 @@ mod tests {
+             enable_feedback: false,
+             expand_edit_card: true,
+             expand_terminal_card: true,
++            collapse_tool_activity: false,
+             terminal_init_command: None,
+             cancel_generation_on_terminal_stop: true,
+             use_modifier_to_send: true,
+diff --git a/crates/agent_ui/src/conversation_view.rs b/crates/agent_ui/src/conversation_view.rs
+index 68c284c..b54daa2 100644
+--- a/crates/agent_ui/src/conversation_view.rs
++++ b/crates/agent_ui/src/conversation_view.rs
+@@ -2128,6 +2128,7 @@ impl ConversationView {
+                         );
+                     });
+                     active.update(cx, |active, cx| {
++                        active.remeasure_tool_activity_group(index, cx);
+                         active.sync_elicitation_state_for_entry(index, window, cx);
+                         active.sync_editor_mode(cx);
+                         active.sync_generating_indicator(cx);
+@@ -2143,6 +2144,7 @@ impl ConversationView {
+                     });
+                     list_state.remeasure_items(*index..*index + 1);
+                     active.update(cx, |active, cx| {
++                        active.remeasure_tool_activity_group(*index, cx);
+                         if active.editing_message == Some(*index)
+                             && !active.can_edit_user_message(*index, cx)
+                         {
+@@ -2174,7 +2176,18 @@ impl ConversationView {
+             // The parent's card and permission rows read the association; the notify below
+             // redraws them.
+             AcpThreadEvent::SubagentAssociationUpdated => {}
+-            AcpThreadEvent::ToolAuthorizationRequested(_) => {
++            AcpThreadEvent::ToolAuthorizationRequested(id) => {
++                // A pending permission must remain visible even inside a collapsed group.
++                let entry_ix = thread.read(cx).permission_request(*id).and_then(|request| {
++                    let tool_call_id =
++                        crate::entry_view_state::permission_request_tool_call_id(request)?;
++                    Some(thread.read(cx).tool_call(tool_call_id)?.0)
++                });
++                if let Some(entry_ix) = entry_ix
++                    && let Some(active) = self.thread_view(&session_id)
++                {
++                    active.read(cx).remeasure_tool_activity_group(entry_ix, cx);
++                }
+                 self.notify_for_action("Waiting for tool confirmation", window, cx);
+             }
+             AcpThreadEvent::ToolAuthorizationReceived(_) => {
+@@ -13793,6 +13806,360 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    fn enable_collapse_tool_activity(cx: &mut TestAppContext) {
++        cx.update(|cx| {
++            cx.update_global::<SettingsStore, _>(|store, cx| {
++                store
++                    .set_user_settings(r#"{ "agent": { "collapse_tool_activity": true } }"#, cx)
++                    .expect("collapse tool activity settings");
++            });
++        });
++    }
++
++    #[gpui::test]
++    async fn test_collapse_tool_activity_groups_tool_calls(cx: &mut TestAppContext) {
++        use crate::entry_view_state::{ToolActivitySummary, tool_activity_group};
++
++        init_test(cx);
++        enable_collapse_tool_activity(cx);
++
++        let tool_call = |id: &str, title: &str, status| {
++            acp_v1::SessionUpdate::ToolCall(
++                acp_v1::ToolCall::new(acp_v1::ToolCallId::new(id), title)
++                    .kind(acp_v1::ToolKind::Read)
++                    .status(status),
++            )
++        };
++        let connection = StubAgentConnection::new();
++        connection.set_next_prompt_updates(vec![
++            acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
++                "Plan the work".into(),
++            )),
++            tool_call(
++                "tool-1",
++                "Read papaya file",
++                acp_v1::ToolCallStatus::Completed,
++            ),
++            tool_call("tool-2", "Run tests", acp_v1::ToolCallStatus::Failed),
++            tool_call("tool-3", "Read more", acp_v1::ToolCallStatus::Completed),
++            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new("Done".into())),
++        ]);
++        let (conversation_view, cx) =
++            setup_full_size_conversation_and_send(connection, "Do the work", cx).await;
++        let thread_view = active_thread(&conversation_view, cx);
++        let group_id = acp_v2::ToolCallId::new("tool-1");
++
++        thread_view.read_with(cx, |view, cx| {
++            let entries = view.thread.read(cx).entries();
++            assert_eq!(entries.len(), 6);
++            let group = tool_activity_group(entries, 3).expect("tool calls should form a group");
++            assert_eq!(group.range, 1..5);
++            assert_eq!(group.id, group_id);
++            assert_eq!(tool_activity_group(entries, 0), None);
++            assert_eq!(tool_activity_group(entries, 5), None);
++
++            let summary = ToolActivitySummary::new(&entries[group.range], cx);
++            assert_eq!(summary.tool_count, 3);
++            assert_eq!(summary.failed_count, 1);
++            assert!(!summary.is_running);
++
++            let state = view.entry_view_state.read(cx);
++            for entry_ix in 1..5 {
++                assert!(state.is_hidden_by_tool_activity(view.thread.read(cx), entry_ix, cx));
++            }
++            assert!(!state.is_hidden_by_tool_activity(view.thread.read(cx), 0, cx));
++            assert!(!state.is_hidden_by_tool_activity(view.thread.read(cx), 5, cx));
++        });
++
++        thread_view.update_in(cx, |view, window, cx| {
++            view.toggle_search(&crate::ToggleSearch, window, cx);
++        });
++        cx.run_until_parked();
++        let bar = thread_view
++            .read_with(cx, |view, _| view.thread_search_bar.clone())
++            .expect("thread_search_bar should be set after toggle_search");
++        bar.update_in(cx, |bar, window, cx| {
++            bar.query_editor.update(cx, |editor, cx| {
++                editor.set_text("papaya", window, cx);
++            });
++            bar.update_matches(window, cx);
++        });
++        cx.run_until_parked();
++        assert_eq!(
++            bar.read_with(cx, |bar, _| bar.match_count()),
++            0,
++            "collapsed tool activity should not be searched",
++        );
++
++        thread_view.update(cx, |view, cx| {
++            view.entry_view_state.update(cx, |state, _| {
++                state.toggle_tool_activity_group_expansion(&group_id);
++            });
++        });
++        bar.update_in(cx, |bar, window, cx| bar.update_matches(window, cx));
++        cx.run_until_parked();
++        assert_eq!(
++            bar.read_with(cx, |bar, _| bar.match_count()),
++            1,
++            "expanded tool activity should be searchable",
++        );
++        thread_view.read_with(cx, |view, cx| {
++            let state = view.entry_view_state.read(cx);
++            assert!(!state.is_hidden_by_tool_activity(view.thread.read(cx), 2, cx));
++        });
++    }
++
++    #[gpui::test]
++    async fn test_collapse_tool_activity_shows_tool_with_generic_permission_request(
++        cx: &mut TestAppContext,
++    ) {
++        init_test(cx);
++        enable_collapse_tool_activity(cx);
++
++        let (conversation_view, cx) =
++            setup_conversation_view(StubAgentServer::default_response(), cx).await;
++        add_to_workspace_with_size(conversation_view.clone(), true, cx);
++        let thread_view = active_thread(&conversation_view, cx);
++        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
++        thread
++            .update(cx, |thread, cx| {
++                thread.upsert_wire_tool_call(
++                    acp_v2::ToolCallUpdate::new("read-tool")
++                        .title("Read file")
++                        .kind(acp_v2::ToolKind::Read)
++                        .status(acp_v2::ToolCallStatus::Completed),
++                    cx,
++                )
++            })
++            .expect("read tool call");
++        upsert_permission_test_tool(&thread, "permission-tool", cx);
++        cx.run_until_parked();
++
++        let is_hidden = |entry_ix, cx: &mut VisualTestContext| {
++            thread_view.read_with(cx, |view, cx| {
++                view.entry_view_state.read(cx).is_hidden_by_tool_activity(
++                    view.thread.read(cx),
++                    entry_ix,
++                    cx,
++                )
++            })
++        };
++        assert!(is_hidden(1, cx));
++
++        let request = generic_permission_prompt(
++            &thread,
++            Some(serde_json::json!({
++                "type": "tool_call", "toolCall": {"toolCallId": "permission-tool"}
++            })),
++            cx,
++        );
++        let (request_id, _response) = request_test_generic_permission(&thread, request, cx);
++        cx.run_until_parked();
++
++        assert!(is_hidden(0, cx));
++        assert!(
++            !is_hidden(1, cx),
++            "tool call with a pending permission request should stay visible",
++        );
++        let selector =
++            Box::leak(format!("generic-permission-option-{request_id:?}-custom").into_boxed_str());
++        let control = cx
++            .debug_bounds(selector)
++            .expect("permission choice should render in the collapsed group");
++        assert!(control.size.height > px(0.));
++    }
++
++    #[gpui::test]
++    async fn test_collapse_tool_activity_keeps_tool_awaiting_confirmation_visible(
++        cx: &mut TestAppContext,
++    ) {
++        use crate::entry_view_state::{ToolActivitySummary, tool_activity_group};
++
++        init_test(cx);
++        enable_collapse_tool_activity(cx);
++
++        let waiting_tool_call_id = acp_v2::ToolCallId::new("tool-2");
++        let connection =
++            StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
++                waiting_tool_call_id.clone(),
++                PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
++                    "1",
++                    "Allow",
++                    acp_v2::PermissionOptionKind::AllowOnce,
++                )]),
++            )]));
++        connection.set_next_prompt_updates(vec![
++            acp_v1::SessionUpdate::ToolCall(
++                acp_v1::ToolCall::new(acp_v1::ToolCallId::new("tool-1"), "Read file")
++                    .kind(acp_v1::ToolKind::Read)
++                    .status(acp_v1::ToolCallStatus::Completed),
++            ),
++            acp_v1::SessionUpdate::ToolCall(
++                acp_v1::ToolCall::new(
++                    acp_v1::ToolCallId::new(waiting_tool_call_id.0.clone()),
++                    "Edit file",
++                )
++                .kind(acp_v1::ToolKind::Edit)
++                .content(vec!["hi".into()]),
++            ),
++        ]);
++        let (conversation_view, cx) =
++            setup_conversation_view(StubAgentServer::new(connection), cx).await;
++        let message_editor = message_editor(&conversation_view, cx);
++        message_editor.update_in(cx, |editor, window, cx| {
++            editor.set_text("Edit the file", window, cx);
++        });
++        active_thread(&conversation_view, cx)
++            .update_in(cx, |view, window, cx| view.send(window, cx));
++        cx.run_until_parked();
++
++        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
++            let entries = view.thread.read(cx).entries();
++            assert_eq!(entries.len(), 3);
++            let group = tool_activity_group(entries, 1).expect("tool calls should form a group");
++            assert_eq!(group.range, 1..3);
++            assert!(ToolActivitySummary::new(&entries[group.range], cx).is_running);
++
++            let state = view.entry_view_state.read(cx);
++            assert!(state.is_hidden_by_tool_activity(view.thread.read(cx), 1, cx));
++            assert!(
++                !state.is_hidden_by_tool_activity(view.thread.read(cx), 2, cx),
++                "tool call awaiting confirmation should stay visible",
++            );
++        });
++    }
++
++    #[gpui::test]
++    async fn test_collapse_tool_activity_is_running_when_earlier_tool_runs(
++        cx: &mut TestAppContext,
++    ) {
++        use crate::entry_view_state::{ToolActivitySummary, tool_activity_group};
++
++        init_test(cx);
++        enable_collapse_tool_activity(cx);
++
++        let connection = StubAgentConnection::new();
++        let (conversation_view, cx) =
++            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
++        let message_editor = message_editor(&conversation_view, cx);
++        message_editor.update_in(cx, |editor, window, cx| {
++            editor.set_text("Do the work", window, cx);
++        });
++        let thread_view = active_thread(&conversation_view, cx);
++        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
++        cx.run_until_parked();
++
++        let session_id =
++            thread_view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
++        let updates = [
++            acp_v1::SessionUpdate::ToolCall(
++                acp_v1::ToolCall::new(acp_v1::ToolCallId::new("tool-1"), "Run tests")
++                    .kind(acp_v1::ToolKind::Execute)
++                    .status(acp_v1::ToolCallStatus::InProgress),
++            ),
++            acp_v1::SessionUpdate::ToolCall(
++                acp_v1::ToolCall::new(acp_v1::ToolCallId::new("tool-2"), "Read file")
++                    .kind(acp_v1::ToolKind::Read)
++                    .status(acp_v1::ToolCallStatus::InProgress),
++            ),
++            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
++                acp_v1::ToolCallId::new("tool-2"),
++                acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::Completed),
++            )),
++        ];
++        for update in updates {
++            cx.update(|_, cx| connection.send_update(session_id.clone(), update, cx));
++            cx.run_until_parked();
++        }
++
++        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
++            let entries = view.thread.read(cx).entries();
++            assert_eq!(entries.len(), 3);
++            let group = tool_activity_group(entries, 1).expect("tool calls should form a group");
++            assert_eq!(group.range, 1..3);
++            assert!(
++                ToolActivitySummary::new(&entries[group.range], cx).is_running,
++                "group should be running while an earlier tool call runs",
++            );
++        });
++    }
++
++    #[gpui::test]
++    async fn test_collapse_tool_activity_is_running_while_background_terminal_runs(
++        cx: &mut TestAppContext,
++    ) {
++        use crate::entry_view_state::{ToolActivitySummary, tool_activity_group};
++
++        init_test(cx);
++        enable_collapse_tool_activity(cx);
++
++        let (conversation_view, cx) =
++            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
++        let thread_view = active_thread(&conversation_view, cx);
++        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
++        thread.update(cx, |thread, cx| {
++            thread
++                .upsert_wire_tool_call(
++                    acp_v2::ToolCallUpdate::new("background-tool")
++                        .title("Run server")
++                        .kind(acp_v2::ToolKind::Execute)
++                        .status(acp_v2::ToolCallStatus::Completed)
++                        .content(vec![acp_v2::ToolCallContent::Terminal(
++                            acp_v2::Terminal::new("background-terminal"),
++                        )]),
++                    cx,
++                )
++                .expect("background tool call");
++        });
++        cx.run_until_parked();
++        thread.update(cx, |thread, cx| {
++            thread
++                .upsert_wire_tool_call(
++                    acp_v2::ToolCallUpdate::new("read-tool")
++                        .title("Read file")
++                        .kind(acp_v2::ToolKind::Read)
++                        .status(acp_v2::ToolCallStatus::Completed),
++                    cx,
++                )
++                .expect("read tool call");
++        });
++        cx.run_until_parked();
++
++        let is_running = |cx: &mut VisualTestContext| {
++            thread.read_with(cx, |thread, cx| {
++                let entries = thread.entries();
++                let group =
++                    tool_activity_group(entries, 0).expect("tool calls should form a group");
++                assert_eq!(group.range, 0..2);
++                ToolActivitySummary::new(&entries[group.range], cx).is_running
++            })
++        };
++        assert!(
++            is_running(cx),
++            "group should be running while a background terminal runs",
++        );
++
++        thread.update(cx, |thread, cx| {
++            thread
++                .upsert_display_terminal(
++                    "background-terminal".into(),
++                    acp_thread::DisplayTerminalPatch {
++                        exit_status: agent_client_protocol::schema::MaybeUndefined::Value(
++                            acp_v2::TerminalExitStatus::new().exit_code(0),
++                        ),
++                        ..Default::default()
++                    },
++                    cx,
++                )
++                .expect("terminal exit");
++        });
++        cx.run_until_parked();
++        assert!(
++            !is_running(cx),
++            "group should be done after the background terminal exits",
++        );
++    }
++
+     #[gpui::test]
+     async fn test_thread_search_includes_expanded_tool_call_content(cx: &mut TestAppContext) {
+         init_test(cx);
+diff --git a/crates/agent_ui/src/conversation_view/thread_search_bar.rs b/crates/agent_ui/src/conversation_view/thread_search_bar.rs
+index e0b90e7..a17ea30 100644
+--- a/crates/agent_ui/src/conversation_view/thread_search_bar.rs
++++ b/crates/agent_ui/src/conversation_view/thread_search_bar.rs
+@@ -345,6 +345,9 @@ impl ThreadSearchBar {
+         let thread = self.thread.read(cx);
+         let entry_view_state = self.entry_view_state.read(cx);
+         for (entry_ix, entry) in thread.entries().iter().enumerate() {
++            if entry_view_state.is_hidden_by_tool_activity(thread, entry_ix, cx) {
++                continue;
++            }
+             match entry {
+                 // Past user messages render through `MessageEditor`, not markdown.
+                 AgentThreadEntry::UserMessage(_) => {
+diff --git a/crates/agent_ui/src/conversation_view/thread_view.rs b/crates/agent_ui/src/conversation_view/thread_view.rs
+index 7f61b57..f289e43 100644
+--- a/crates/agent_ui/src/conversation_view/thread_view.rs
++++ b/crates/agent_ui/src/conversation_view/thread_view.rs
+@@ -1,7 +1,10 @@
+ use crate::{
+     CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
+     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
+-    entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
++    entry_view_state::{
++        TERMINAL_CONTENT_TOP_PADDING, ToolActivityGroup, ToolActivitySummary,
++        entry_needs_user_input, tool_activity_group,
++    },
+     open_abs_path_at_point, project_path_for_file_link,
+     thread_metadata_store::{ThreadId, ThreadMetadataStore},
+ };
+@@ -758,6 +761,7 @@ pub struct ThreadView {
+     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
+     thread_feedback: ThreadFeedbackState,
+     pub list_state: ListState,
++    collapse_tool_activity: bool,
+     pub session_capabilities: SharedSessionCapabilities,
+     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
+     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
+@@ -1050,6 +1054,15 @@ impl ThreadView {
+ 
+         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
+         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
++        subscriptions.push(cx.observe_global::<SettingsStore>(|this, cx| {
++            let collapse_tool_activity = AgentSettings::get_global(cx).collapse_tool_activity;
++            if this.collapse_tool_activity != collapse_tool_activity {
++                this.collapse_tool_activity = collapse_tool_activity;
++                this.list_state
++                    .remeasure_items(0..this.list_state.item_count());
++                cx.notify();
++            }
++        }));
+         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
+             if matches!(
+                 event,
+@@ -1301,6 +1314,7 @@ impl ThreadView {
+             model_selector,
+             profile_selector,
+             list_state,
++            collapse_tool_activity: AgentSettings::get_global(cx).collapse_tool_activity,
+             session_capabilities,
+             resumed_without_history,
+             _subscriptions: subscriptions,
+@@ -7638,7 +7652,13 @@ impl ThreadView {
+ 
+         let mut assistant_message_is_blank = false;
+ 
++        let tool_activity = self.collapsed_tool_activity_group(entry_ix, cx);
++        let is_hidden_tool_activity = tool_activity.as_ref().is_some_and(|(_, is_expanded)| {
++            !is_expanded && !entry_needs_user_input(entry, self.thread.read(cx))
++        });
++
+         let primary = match &entry {
++            _ if is_hidden_tool_activity => Empty.into_any(),
+             AgentThreadEntry::UserMessage(message) => {
+                 if message.content.source_blocks().is_empty() {
+                     return Empty.into_any_element();
+@@ -7966,6 +7986,15 @@ impl ThreadView {
+             }
+         };
+ 
++        let primary = match tool_activity {
++            Some((group, is_expanded)) if group.range.start == entry_ix => v_flex()
++                .w_full()
++                .child(self.render_tool_activity_summary(&group, is_expanded, window, cx))
++                .child(primary)
++                .into_any_element(),
++            _ => primary,
++        };
++
+         let is_subagent_output = self.is_subagent()
+             && matches!(entry, AgentThreadEntry::AssistantMessage(msg) if msg.is_subagent_output);
+ 
+@@ -8991,6 +9020,145 @@ impl ThreadView {
+         )
+     }
+ 
++    fn collapsed_tool_activity_group(
++        &self,
++        entry_ix: usize,
++        cx: &App,
++    ) -> Option<(ToolActivityGroup, bool)> {
++        if !self.collapse_tool_activity {
++            return None;
++        }
++        let group = tool_activity_group(self.thread.read(cx).entries(), entry_ix)?;
++        let is_expanded = self
++            .entry_view_state
++            .read(cx)
++            .is_tool_activity_group_expanded(&group.id);
++        Some((group, is_expanded))
++    }
++
++    pub(crate) fn remeasure_tool_activity_group(&self, entry_ix: usize, cx: &App) {
++        if !self.collapse_tool_activity {
++            return;
++        }
++        // The summary row at the start of the group shows totals of the whole group,
++        // so a change to any entry changes the height and content of the first row.
++        let entries = self.thread.read(cx).entries();
++        let start = tool_activity_group(entries, entry_ix)
++            .or_else(|| tool_activity_group(entries, entry_ix.checked_sub(1)?))
++            .map_or(entry_ix.saturating_sub(1), |group| group.range.start);
++        let end = (entry_ix + 1).min(self.list_state.item_count());
++        if start < end {
++            self.list_state.remeasure_items(start..end);
++        }
++    }
++
++    fn toggle_tool_activity_group(
++        &mut self,
++        group: &ToolActivityGroup,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.entry_view_state.update(cx, |entry_view_state, _| {
++            entry_view_state.toggle_tool_activity_group_expansion(&group.id);
++        });
++        self.list_state.remeasure_items(group.range.clone());
++        self.refresh_thread_search(window, cx);
++        cx.notify();
++    }
++
++    fn render_tool_activity_summary(
++        &self,
++        group: &ToolActivityGroup,
++        is_expanded: bool,
++        window: &Window,
++        cx: &Context<Self>,
++    ) -> AnyElement {
++        let ToolActivitySummary {
++            tool_count,
++            failed_count,
++            is_running,
++        } = ToolActivitySummary::new(
++            self.thread
++                .read(cx)
++                .entries()
++                .get(group.range.clone())
++                .unwrap_or_default(),
++            cx,
++        );
++
++        let title = match (is_running, tool_count) {
++            (true, 1) => "Using 1 tool".to_string(),
++            (true, count) => format!("Using {count} tools"),
++            (false, 1) => "Used 1 tool".to_string(),
++            (false, count) => format!("Used {count} tools"),
++        };
++
++        let header_id = SharedString::from(format!("tool-activity-header-{}", group.range.start));
++        let card_header_id =
++            SharedString::from(format!("tool-activity-group-{}", group.range.start));
++        let font_size = self.tool_name_font_size();
++
++        let icon = if is_running {
++            SpinnerLabel::new()
++                .size(LabelSize::Small)
++                .into_any_element()
++        } else if failed_count > 0 {
++            Icon::new(IconName::XCircle)
++                .size(IconSize::Small)
++                .color(Color::Error)
++                .into_any_element()
++        } else {
++            Icon::new(IconName::ToolHammer)
++                .size(IconSize::Small)
++                .color(Color::Muted)
++                .into_any_element()
++        };
++
++        let toggle_group = group.clone();
++        let disclosure_group = group.clone();
++
++        h_flex()
++            .id(header_id)
++            .group(&card_header_id)
++            .px_5()
++            .py_1()
++            .w_full()
++            .justify_between()
++            .cursor_pointer()
++            .child(
++                h_flex()
++                    .h(window.line_height() - px(2.))
++                    .gap_1p5()
++                    .overflow_hidden()
++                    .child(h_flex().w_4().justify_center().child(icon))
++                    .child(
++                        Label::new(title)
++                            .size(LabelSize::Custom(font_size))
++                            .color(Color::Muted),
++                    )
++                    .when(failed_count > 0, |this| {
++                        this.child(
++                            Label::new(format!("· {failed_count} failed"))
++                                .size(LabelSize::Custom(font_size))
++                                .color(Color::Error),
++                        )
++                    }),
++            )
++            .child(
++                Disclosure::new(("tool-activity-disclosure", group.range.start), is_expanded)
++                    .opened_icon(IconName::ChevronUp)
++                    .closed_icon(IconName::ChevronDown)
++                    .visible_on_hover(&card_header_id)
++                    .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
++                        this.toggle_tool_activity_group(&disclosure_group, window, cx);
++                    })),
++            )
++            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
++                this.toggle_tool_activity_group(&toggle_group, window, cx);
++            }))
++            .into_any_element()
++    }
++
+     fn render_thinking_block(
+         &self,
+         entry_ix: usize,
+diff --git a/crates/agent_ui/src/entry_view_state.rs b/crates/agent_ui/src/entry_view_state.rs
+index 3677c56..3a8d085 100644
+--- a/crates/agent_ui/src/entry_view_state.rs
++++ b/crates/agent_ui/src/entry_view_state.rs
+@@ -1,6 +1,8 @@
+ use std::{ops::Range, sync::Arc};
+ 
+-use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall};
++use acp_thread::{
++    AcpThread, AgentThreadEntry, AssistantMessageChunk, PermissionRequest, ToolCall, ToolCallStatus,
++};
+ use agent::ThreadStore;
+ use agent_client_protocol::v2::schema as acp_v2;
+ use agent_settings::AgentSettings;
+@@ -65,6 +67,9 @@ pub struct EntryViewState {
+     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
+     expanded_compactions: HashSet<usize>,
+     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
++    /// Tool activity groups the user expanded, keyed by the first tool call of the group.
++    /// The first tool call stays stable while the agent appends entries to the group.
++    expanded_tool_activity_groups: HashSet<acp_v2::ToolCallId>,
+     /// Subagent cards shown for an ACP parent's outgoing session messages.
+     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
+ }
+@@ -89,6 +94,7 @@ impl EntryViewState {
+             user_toggled_thinking_blocks: HashSet::default(),
+             expanded_compactions: HashSet::default(),
+             expanded_tool_calls: HashSet::default(),
++            expanded_tool_activity_groups: HashSet::default(),
+             expanded_session_message_cards: HashSet::default(),
+         }
+     }
+@@ -115,6 +121,31 @@ impl EntryViewState {
+         }
+     }
+ 
++    pub(crate) fn is_tool_activity_group_expanded(&self, group_id: &acp_v2::ToolCallId) -> bool {
++        self.expanded_tool_activity_groups.contains(group_id)
++    }
++
++    pub(crate) fn is_hidden_by_tool_activity(
++        &self,
++        thread: &AcpThread,
++        entry_ix: usize,
++        cx: &App,
++    ) -> bool {
++        let entries = thread.entries();
++        AgentSettings::get_global(cx).collapse_tool_activity
++            && entries
++                .get(entry_ix)
++                .is_some_and(|entry| !entry_needs_user_input(entry, thread))
++            && tool_activity_group(entries, entry_ix)
++                .is_some_and(|group| !self.is_tool_activity_group_expanded(&group.id))
++    }
++
++    pub(crate) fn toggle_tool_activity_group_expansion(&mut self, group_id: &acp_v2::ToolCallId) {
++        if !self.expanded_tool_activity_groups.remove(group_id) {
++            self.expanded_tool_activity_groups.insert(group_id.clone());
++        }
++    }
++
+     pub(crate) fn is_session_message_card_expanded(&self, message_id: &acp_v2::MessageId) -> bool {
+         self.expanded_session_message_cards.contains(message_id)
+     }
+@@ -666,6 +697,128 @@ impl EntryViewState {
+ 
+ impl EventEmitter<EntryViewEvent> for EntryViewState {}
+ 
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct ToolActivityGroup {
++    pub range: Range<usize>,
++    pub id: acp_v2::ToolCallId,
++}
++
++pub(crate) fn entry_needs_user_input(entry: &AgentThreadEntry, thread: &AcpThread) -> bool {
++    let AgentThreadEntry::ToolCall(tool_call) = entry else {
++        return false;
++    };
++    // ACP v2 permission requests don't set the tool call's authorization, so the
++    // status doesn't change. Their prompt renders inside the tool call it names.
++    tool_call.status() == ToolCallStatus::WaitingForConfirmation
++        || thread
++            .pending_permission_requests()
++            .any(|request| permission_request_tool_call_id(request) == Some(&tool_call.id))
++}
++
++pub(crate) fn permission_request_tool_call_id(
++    request: &PermissionRequest,
++) -> Option<&acp_v2::ToolCallId> {
++    if let Some(tool_call_id) = request.legacy_tool_call_id() {
++        return Some(tool_call_id);
++    }
++    match request.generic_request()?.subject.as_ref()? {
++        acp_v2::RequestPermissionSubject::ToolCall(subject) => {
++            Some(&subject.tool_call.tool_call_id)
++        }
++        _ => None,
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) struct ToolActivitySummary {
++    pub tool_count: usize,
++    pub failed_count: usize,
++    pub is_running: bool,
++}
++
++impl ToolActivitySummary {
++    pub(crate) fn new(entries: &[AgentThreadEntry], cx: &App) -> Self {
++        let mut summary = Self {
++            tool_count: 0,
++            failed_count: 0,
++            is_running: false,
++        };
++        for entry in entries {
++            let AgentThreadEntry::ToolCall(tool_call) = entry else {
++                continue;
++            };
++            summary.tool_count += 1;
++            match tool_call.status() {
++                ToolCallStatus::Failed => summary.failed_count += 1,
++                ToolCallStatus::Pending
++                | ToolCallStatus::WaitingForConfirmation
++                | ToolCallStatus::InProgress
++                | ToolCallStatus::Paused => summary.is_running = true,
++                ToolCallStatus::Completed | ToolCallStatus::Rejected | ToolCallStatus::Canceled => {
++                }
++            }
++            // A terminal keeps running after its tool call ends when the agent runs
++            // the command in the background. Its card shows it as running.
++            if tool_call
++                .terminals()
++                .any(|terminal| terminal.read(cx).output().is_none())
++            {
++                summary.is_running = true;
++            }
++        }
++        summary
++    }
++}
++
++fn is_tool_activity_entry(entry: &AgentThreadEntry) -> bool {
++    match entry {
++        AgentThreadEntry::ToolCall(_) => true,
++        AgentThreadEntry::AssistantMessage(message) => {
++            !message.indented
++                && !message.chunks.is_empty()
++                && message
++                    .chunks
++                    .iter()
++                    .all(|chunk| matches!(chunk, AssistantMessageChunk::Thought { .. }))
++        }
++        AgentThreadEntry::UserMessage(_)
++        | AgentThreadEntry::SessionMessage(_)
++        | AgentThreadEntry::Elicitation(_)
++        | AgentThreadEntry::ContextCompaction(_) => false,
++    }
++}
++
++/// Finds the tool activity group that contains `entry_ix`. A group must have at
++/// least two entries and one tool call, because collapsing a single entry hides
++/// nothing.
++pub(crate) fn tool_activity_group(
++    entries: &[AgentThreadEntry],
++    entry_ix: usize,
++) -> Option<ToolActivityGroup> {
++    if !is_tool_activity_entry(entries.get(entry_ix)?) {
++        return None;
++    }
++    let start = entries[..entry_ix]
++        .iter()
++        .rposition(|entry| !is_tool_activity_entry(entry))
++        .map_or(0, |ix| ix + 1);
++    let end = entries[entry_ix..]
++        .iter()
++        .position(|entry| !is_tool_activity_entry(entry))
++        .map_or(entries.len(), |offset| entry_ix + offset);
++    let range = start..end;
++    if range.len() < 2 {
++        return None;
++    }
++    let id = entries[range.clone()]
++        .iter()
++        .find_map(|entry| match entry {
++            AgentThreadEntry::ToolCall(tool_call) => Some(tool_call.id.clone()),
++            _ => None,
++        })?;
++    Some(ToolActivityGroup { range, id })
++}
++
+ pub struct EntryViewEvent {
+     pub entry_index: usize,
+     pub view_event: ViewEvent,
+diff --git a/crates/settings_content/src/agent.rs b/crates/settings_content/src/agent.rs
+index 159c385..559c076 100644
+--- a/crates/settings_content/src/agent.rs
++++ b/crates/settings_content/src/agent.rs
+@@ -361,6 +361,11 @@ pub struct AgentSettingsContent {
+     ///
+     /// Default: true
+     pub expand_terminal_card: Option<bool>,
++    /// Whether to collapse consecutive tool calls and thinking blocks in the agent panel
++    /// into a single summary row. Tool calls that wait for user input are always shown.
++    ///
++    /// Default: false
++    pub collapse_tool_activity: Option<bool>,
+     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
+     /// The command is sent to the shell as if typed, so it is interpreted by your
+     /// configured shell (including on Windows and remote/WSL projects).
+diff --git a/crates/settings_ui/src/page_data.rs b/crates/settings_ui/src/page_data.rs
+index f29bcdc..b6036c7 100644
+--- a/crates/settings_ui/src/page_data.rs
++++ b/crates/settings_ui/src/page_data.rs
+@@ -9492,6 +9492,29 @@ fn ai_page(cx: &App) -> SettingsPage {
+                 metadata: None,
+                 files: USER,
+             }),
++            SettingsPageItem::SettingItem(SettingItem {
++                title: "Collapse Tool Activity",
++                description: "Whether to collapse consecutive tool calls and thinking blocks into a single summary row.",
++                field: Box::new(SettingField {
++                    organization_override: None,
++                    json_path: Some("agent.collapse_tool_activity"),
++                    pick: |settings_content| {
++                        settings_content
++                            .agent
++                            .as_ref()?
++                            .collapse_tool_activity
++                            .as_ref()
++                    },
++                    write: |settings_content, value, _| {
++                        settings_content
++                            .agent
++                            .get_or_insert_default()
++                            .collapse_tool_activity = value;
++                    },
++                }),
++                metadata: None,
++                files: USER,
++            }),
+             SettingsPageItem::SettingItem(SettingItem {
+                 title: "Terminal Thread Init Command",
+                 description: "Command to automatically run when Zed creates a Terminal Thread shell in the agent panel. Runs in your configured shell.",
+diff --git a/docs/src/reference/all-settings.md b/docs/src/reference/all-settings.md
+index 1a6f3d0..86fbddd 100644
+--- a/docs/src/reference/all-settings.md
++++ b/docs/src/reference/all-settings.md
+@@ -7097,6 +7097,7 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar
+ | `play_sound_when_agent_done`           | `"never"`                                       | Completion and input-required sounds: `"never"`, `"when_hidden"`, or `"always"`.                      |
+ | `expand_edit_card`                     | `true`                                          | Expand new edit cards to show diffs.                                                                  |
+ | `expand_terminal_card`                 | `true`                                          | Expand new terminal cards to show output.                                                             |
++| `collapse_tool_activity`               | `false`                                         | Collapse consecutive tool calls and thinking blocks into one summary row.                             |
+ | `terminal_init_command`                | `""`                                            | Command run when creating or recreating a Terminal Thread shell, or an empty string to disable.       |
+ | `thinking_display`                     | `"auto"`                                        | Thinking-block presentation: `"auto"`, `"preview"`, `"always_expanded"`, or `"always_collapsed"`.     |
+ | `cancel_generation_on_terminal_stop`   | `true`                                          | Cancel generation when clicking the terminal tool's Stop button.                                      |

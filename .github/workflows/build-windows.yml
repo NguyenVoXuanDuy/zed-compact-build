@@ -1,0 +1,50 @@
+name: Build Zed with compact tool activity
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zed-compact-windows
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0-x86_64-pc-windows-msvc
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_RELEASE_FAST_DEBUG: '0'
+      CARGO_PROFILE_RELEASE_FAST_OPT_LEVEL: '1'
+      ZED_RELEASE_CHANNEL: stable
+      ZED_UPDATE_EXPLANATION: 'Custom Zed 1.32.0 with the reviewed compact-tool-activity patch; use the official Zed installation for normal updates.'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out build instructions
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: builder
+          persist-credentials: false
+      - name: Check out the installed official Zed version
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: zed-industries/zed
+          ref: 53049128656d3c46bf910399794d78b2ae83c10e
+          path: source
+          persist-credentials: false
+      - name: Build, test and scan
+        run: ./builder/build.ps1
+      - name: Upload verified executable and reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: zed-1.32.0-compact-windows-x64
+          path: bundle/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 9
