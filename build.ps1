@@ -40,7 +40,7 @@ try {
 
     cargo build --locked --profile release-fast --package zed --bin zed --target x86_64-pc-windows-msvc
     New-Item -ItemType Directory -Path $bundleRoot -Force | Out-Null
-    $binaryRoot = Join-Path $sourceRoot 'target/x86_64-pc-windows-msvc/release-fast'
+    $binaryRoot = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release-fast'
     Copy-Item -LiteralPath (Join-Path $binaryRoot 'zed.exe') -Destination (Join-Path $bundleRoot 'Zed.exe')
     foreach ($supportFile in @('conpty.dll', 'OpenConsole.exe')) {
         $supportPath = Join-Path $binaryRoot $supportFile

@@ -18,6 +18,7 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.100.0-x86_64-pc-windows-msvc
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
+      CARGO_TARGET_DIR: C:\zed-compact-target
       CARGO_PROFILE_RELEASE_FAST_DEBUG: '0'
       CARGO_PROFILE_RELEASE_FAST_OPT_LEVEL: '1'
       ZED_RELEASE_CHANNEL: stable
